@@ -391,26 +391,36 @@ final class ZStream[-R, +E, +A] private (val channel: ZChannel[R, Any, Any, Any,
    *   Prefer capacities that are powers of 2 for better performance.
    */
   def buffer(capacity: => Int)(implicit trace: Trace): ZStream[R, E, A] = {
-    val queue = self.toQueueOfElements(capacity)
-    new ZStream(
-      ZChannel.unwrapScoped[R] {
-        queue.map { queue =>
-          lazy val process: ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit] =
-            ZChannel.fromZIO {
-              queue.take
-            }.flatMap { (exit: Exit[Option[E], A]) =>
-              exit.foldExit(
-                Cause
-                  .flipCauseOption(_)
-                  .fold[ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit]](ZChannel.unit)(ZChannel.refailCause),
-                value => ZChannel.write(Chunk.single(value)) *> process
-              )
-            }
+    ZStream.fromPull[R, E, A] {
+      for {
+        requestedCapacity <- ZIO.succeed(capacity)
+        queue   <- ZIO.acquireRelease(Queue.bounded[Exit[Option[E], A]](requestedCapacity))(_.shutdown)
+        permits <- ZIO.acquireRelease(Queue.bounded[Unit](requestedCapacity))(_.shutdown)
+        _       <- ZIO.foreachDiscard(0 until requestedCapacity)(_ => permits.offer(()))
+        pull    <- self.toPull
+        _ <- {
+               def offerChunk(chunk: Chunk[A]): ZIO[R, Nothing, Unit] =
+                 if (chunk.isEmpty) permits.offer(()).unit
+                 else
+                   queue.offer(Exit.succeed(chunk(0))).unit *>
+                     ZIO.foreachDiscard(chunk.drop(1))(a => permits.take *> queue.offer(Exit.succeed(a)).unit)
 
-          process
+               def producer: ZIO[R, Nothing, Unit] =
+                 permits.take *>
+                   pull.exit.flatMap {
+                     case Exit.Success(chunk) => offerChunk(chunk) *> producer
+                     case Exit.Failure(cause) => queue.offer(Exit.failCause(cause)).unit
+                   }
+
+               producer.forkScoped
+             }
+      } yield {
+        queue.take.flatMap {
+          case Exit.Success(value) => permits.offer(()).unit *> ZIO.succeed(Chunk.single(value))
+          case Exit.Failure(cause) => permits.offer(()).unit *> ZIO.failCause(cause)
         }
       }
-    )
+    }
   }
 
   /**
@@ -421,25 +431,31 @@ final class ZStream[-R, +E, +A] private (val channel: ZChannel[R, Any, Any, Any,
    *   Prefer capacities that are powers of 2 for better performance.
    */
   def bufferChunks(capacity: => Int)(implicit trace: Trace): ZStream[R, E, A] = {
-    val queue = self.toQueue(capacity)
-    new ZStream(
-      ZChannel.unwrapScoped[R] {
-        queue.map { queue =>
-          lazy val process: ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit] =
-            ZChannel.fromZIO {
-              queue.take
-            }.flatMap { (take: Take[E, A]) =>
-              take.fold(
-                ZChannel.unit,
-                error => ZChannel.refailCause(error),
-                value => ZChannel.write(value) *> process
-              )
-            }
+    ZStream.fromPull[R, E, A] {
+      for {
+        requestedCapacity <- ZIO.succeed(capacity)
+        queue   <- ZIO.acquireRelease(Queue.bounded[Take[E, A]](requestedCapacity))(_.shutdown)
+        permits <- ZIO.acquireRelease(Queue.bounded[Unit](requestedCapacity))(_.shutdown)
+        _       <- ZIO.foreachDiscard(0 until requestedCapacity)(_ => permits.offer(()))
+        pull    <- self.toPull
+        _ <- {
+               def producer: ZIO[R, Nothing, Unit] =
+                 permits.take *>
+                   pull.exit.flatMap {
+                     case Exit.Success(chunk) if chunk.isEmpty =>
+                       permits.offer(()).unit *> producer
+                     case Exit.Success(chunk) =>
+                       queue.offer(Take.chunk(chunk)).unit *> producer
+                     case Exit.Failure(cause) =>
+                       queue.offer(Take(Exit.failCause(cause))).unit
+                   }
 
-          process
-        }
+               producer.forkScoped
+             }
+      } yield {
+        queue.take.flatMap(take => permits.offer(()).unit *> ZIO.done(take.exit))
       }
-    )
+    }
   }
 
   /**

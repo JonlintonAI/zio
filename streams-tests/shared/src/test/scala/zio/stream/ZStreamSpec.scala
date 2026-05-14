@@ -607,6 +607,37 @@ object ZStreamSpec extends ZIOBaseSpec {
               _  <- latch.await
               l2 <- ref.get
             } yield assert(l1.toList)(equalTo((1 to 2).toList)) && assert(l2.reverse)(equalTo((1 to 4).toList))
+          },
+          test("does not pull more than the requested buffer capacity ahead of downstream") {
+            for {
+              started         <- Ref.make(List.empty[Int])
+              secondStarted   <- Promise.make[Nothing, Unit]
+              thirdStarted    <- Promise.make[Nothing, Unit]
+              processingFirst <- Promise.make[Nothing, Unit]
+              next            <- Ref.make(0)
+              stream = ZStream
+                         .repeatZIO {
+                           next.updateAndGet(_ + 1).flatMap { n =>
+                             started.update(n :: _) *>
+                               secondStarted.succeed(()).when(n == 2) *>
+                               thirdStarted.succeed(()).when(n == 3).as(n)
+                           }
+                         }
+                         .take(3)
+                         .buffer(1)
+              fiber <- stream
+                         .runForeach { n =>
+                           ZIO.when(n == 1)(processingFirst.succeed(()) *> ZIO.never)
+                         }
+                         .fork
+              _            <- secondStarted.await
+              _            <- processingFirst.await
+              _            <- ZIO.yieldNow.repeatN(100)
+              pulledThird  <- thirdStarted.isDone
+              pulledValues <- started.get
+              _            <- fiber.interrupt
+            } yield assert(pulledValues.reverse)(equalTo(List(1, 2))) &&
+              assert(pulledThird)(isFalse)
           }
         ),
         suite("bufferChunks")(
